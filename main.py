@@ -7,10 +7,15 @@ import edge_tts
 app = FastAPI()
 
 RELAY_SECRET = os.environ.get("RELAY_SECRET", "")
-# Microsoft сегодня часто отвечает «звук не получен» на английский текст русским голосом (отказ приходит за 3-6 с, успех за 1-5 с).
-# Поэтому пробуем несколько раз ОДНОВРЕМЕННО и берём первый удавшийся: быстрее, чем по очереди. Всего не дольше ~9 с:
-# школа ждёт ответа релея 10 с и дальше идёт на запасной голос.
-ROUNDS = ((4, 5.0), (4, 3.5))   # (сколько попыток сразу, сколько секунд ждать каждую)
+# Microsoft иногда отвечает «звук не получен» (отказ за 3-6 с, успех за 1-5 с), особенно на английский текст русским голосом.
+# Попытки запускаются ПО ОЧЕРЕДИ с интервалом, а не все разом (32 соединения на одну сцену Microsoft сам отбивает), и первая удавшаяся
+# побеждает. Всего не дольше DEADLINE секунд: школа ждёт релей 10 с и дальше идёт на запасной голос.
+MAX_ATTEMPTS = 4
+STAGGER = 2.0         # через сколько секунд без успеха запускать следующую попытку
+ATTEMPT_LIMIT = 5.0   # сколько ждать одну попытку
+DEADLINE = 9.0
+MAX_CONNECTIONS = 6   # одновременных соединений с Microsoft на весь релей
+_slots = asyncio.Semaphore(MAX_CONNECTIONS)
 
 
 class TTSRequest(BaseModel):
@@ -24,7 +29,7 @@ async def health():
     return {"status": "ok"}
 
 
-async def attempt(req: TTSRequest, limit: float) -> bytes:
+async def attempt(req: TTSRequest) -> bytes:
     audio = b""
 
     async def go():
@@ -33,7 +38,8 @@ async def attempt(req: TTSRequest, limit: float) -> bytes:
             if chunk["type"] == "audio":
                 audio += chunk["data"]
 
-    await asyncio.wait_for(go(), limit)
+    async with _slots:
+        await asyncio.wait_for(go(), ATTEMPT_LIMIT)
     if not audio:
         raise ValueError("пустой ответ")
     return audio
@@ -41,21 +47,29 @@ async def attempt(req: TTSRequest, limit: float) -> bytes:
 
 async def synthesize(req: TTSRequest):
     """(звук, число запущенных попыток). Первый удавшийся побеждает, остальные отменяются."""
-    started = 0
-    for count, limit in ROUNDS:
-        tasks = [asyncio.create_task(attempt(req, limit)) for _ in range(count)]
-        started += count
-        pending = set(tasks)
-        try:
-            while pending:
-                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-                for d in done:
-                    if d.exception() is None:
-                        return d.result(), started
-        finally:
-            for p in pending:
-                p.cancel()
-    return b"", started
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    pending, started = set(), 0
+    try:
+        while True:
+            if started < MAX_ATTEMPTS:
+                pending.add(asyncio.create_task(attempt(req)))
+                started += 1
+                wait = STAGGER
+            else:
+                wait = DEADLINE - (loop.time() - start)
+            wait = min(wait, DEADLINE - (loop.time() - start))
+            if not pending or wait <= 0:
+                return b"", started
+            done, pending = await asyncio.wait(pending, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
+            for d in done:
+                if d.exception() is None:
+                    return d.result(), started
+            if started >= MAX_ATTEMPTS and not pending:
+                return b"", started
+    finally:
+        for p in pending:
+            p.cancel()
 
 
 @app.post("/tts")
